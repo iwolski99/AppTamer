@@ -1,0 +1,55 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to publish the "latest" release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ubuntu-latest runners ship with the Android SDK preinstalled (ANDROID_HOME).
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk AppTamer.apk
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppTamer-apk
+          path: AppTamer.apk
+
+      # On every push to main, refresh a "latest" release so you can download
+      # the APK straight from your phone's browser without logging into GitHub.
+      - name: Publish "latest" release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: AppTamer (latest build)
+          prerelease: true
+          make_latest: true
+          body: |
+            Automatic build #${{ github.run_number }} from ${{ github.sha }}.
+            Download **AppTamer.apk** below and open it on your phone to install.
+          files: AppTamer.apk

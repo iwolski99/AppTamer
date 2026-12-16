@@ -1,0 +1,125 @@
+package com.apptamer.app
+
+import android.os.BatteryManager
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
+import java.util.Locale
+
+interface Screen {
+    val view: View
+    fun refresh()
+}
+
+class BatteryScreen(private val act: AppCompatActivity) : Screen {
+    private val d = act.resources.displayMetrics.density
+    private val adapter = RowAdapter(
+        onClick = { r -> r.pkg?.let { AppActionsDialog.show(act, it) { refresh() } } }
+    )
+    private val header = TextView(act).apply {
+        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+    }
+    private var sortBackground = false
+    private var report: BatteryStats.Report? = null
+
+    override val view: View = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL
+        val p = (16 * d).toInt()
+        val top = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(p, p / 2, p, 0)
+        }
+        top.addView(header)
+        val chips = ChipGroup(act).apply { isSingleSelection = true; isSelectionRequired = true }
+        val total = Chip(act, null, com.google.android.material.R.attr.chipStyle).apply {
+            text = "Total drain"; isCheckable = true; isChecked = true; id = View.generateViewId()
+        }
+        val bg = Chip(act, null, com.google.android.material.R.attr.chipStyle).apply {
+            text = "Background drain"; isCheckable = true; id = View.generateViewId()
+        }
+        chips.addView(total); chips.addView(bg)
+        chips.setOnCheckedStateChangeListener { _, ids ->
+            sortBackground = ids.contains(bg.id); render()
+        }
+        val refreshBtn = MaterialButton(act, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Refresh"; setOnClickListener { refresh() }
+        }
+        val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(chips, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(refreshBtn)
+        top.addView(row)
+        addView(top)
+        addView(RecyclerView(act).apply {
+            layoutManager = LinearLayoutManager(act)
+            adapter = this@BatteryScreen.adapter
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    }
+
+    private fun level(): Int = act.getSystemService(BatteryManager::class.java)
+        .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+
+    override fun refresh() {
+        header.text = "Battery ${level()}% · reading battery stats…"
+        Bg.run({ BatteryStats.parse(Shell.exec("dumpsys batterystats --charged")) }) { r ->
+            r.onSuccess { report = it; render() }
+                .onFailure {
+                    report = null
+                    header.text = "Battery ${level()}%\n${it.message ?: it}"
+                    adapter.rows = emptyList()
+                }
+        }
+    }
+
+    private fun bgOf(u: BatteryStats.UidDrain) = (u.bg ?: 0.0) + (u.fgs ?: 0.0)
+
+    private fun render() {
+        val rep = report ?: return
+        val pm = act.packageManager
+        val hasBg = rep.uids.any { it.bg != null }
+        header.text = buildString {
+            append("Battery ${level()}%")
+            rep.timeOnBattery?.let { append(" · on battery for $it") }
+            if (rep.computedDrain != null && rep.capacity != null)
+                append("\nUsed ≈ ${rep.computedDrain.toInt()} of ${rep.capacity.toInt()} mAh since last full charge")
+            if (sortBackground && !hasBg) append("\n(This Android version doesn't split foreground/background; showing totals.)")
+            append("\nTap an app to restrict it.")
+        }
+        val sorted = if (sortBackground && hasBg) rep.uids.sortedByDescending { bgOf(it) } else rep.uids
+        val metric: (BatteryStats.UidDrain) -> Double = if (sortBackground && hasBg) ::bgOf else { u -> u.total }
+        val max = sorted.maxOfOrNull(metric)?.takeIf { it > 0 } ?: 1.0
+        val drain = rep.computedDrain?.takeIf { it > 0 }
+
+        Bg.run({
+            sorted.filter { metric(it) >= 0.05 }.take(80).map { u ->
+                val pkgs = pm.getPackagesForUid(u.uid)?.toList().orEmpty()
+                val sysName = BatteryStats.systemUidName(u.uid)
+                val main = pkgs.firstOrNull()
+                val ai = main?.let { Actions.appInfo(act, it) }
+                val title = when {
+                    sysName != null -> sysName
+                    ai != null -> pm.getApplicationLabel(ai).toString() + if (pkgs.size > 1) " +${pkgs.size - 1}" else ""
+                    else -> "UID ${u.uid}"
+                }
+                val sub = buildString {
+                    if (u.bg != null || u.fgs != null) append(String.format(Locale.US, "bg %.1f · fg service %.1f · fg %.1f", u.bg ?: 0.0, u.fgs ?: 0.0, u.fg ?: 0.0))
+                    drain?.let { append(String.format(Locale.US, "%s%.1f%% of drain", if (isNotEmpty()) " · " else "", 100 * u.total / it)) }
+                }
+                Row(
+                    key = u.uid.toString(),
+                    pkg = if (sysName == null && pkgs.size == 1) main else null,
+                    title = title,
+                    subtitle = sub,
+                    value = String.format(Locale.US, "%.1f mAh", metric(u)),
+                    icon = ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() } ?: act.getDrawable(R.drawable.ic_battery),
+                    bar = (1000 * metric(u) / max).toInt(),
+                )
+            }
+        }) { r -> r.onSuccess { adapter.rows = it } }
+    }
+}

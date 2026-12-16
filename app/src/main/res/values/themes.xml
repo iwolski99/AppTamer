@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.AppTamer" parent="Theme.Material3.DayNight">
+        <item name="colorPrimary">#1E88A8</item>
+        <item name="colorSecondary">#F2A33A</item>
+    </style>
+</resources>
