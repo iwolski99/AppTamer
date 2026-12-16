@@ -26,7 +26,21 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
         setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
     }
     private var sortBackground = false
+    private var shareBtn: View? = null
     private var report: BatteryStats.Report? = null
+    private var lastRaw: String = ""
+
+    private fun shareRaw() {
+        val stats = lastRaw.lines()
+        val i = stats.indexOfFirst { it.contains("Estimated power use") }
+        val excerpt = (if (i >= 0) stats.drop(i).take(300) else stats.take(300)).joinToString("\n")
+        val checkin = lastRaw.substringAfter("===== checkin =====", "").lines()
+            .filter { it.contains(",pwi,") }.take(100).joinToString("\n")
+        act.startActivity(android.content.Intent.createChooser(
+            android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+                .putExtra(android.content.Intent.EXTRA_TEXT, excerpt + "\n\n--- checkin pwi ---\n" + checkin),
+            "Share battery stats"))
+    }
 
     override val view: View = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
@@ -50,10 +64,15 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
         val refreshBtn = MaterialButton(act, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
             text = "Refresh"; setOnClickListener { refresh() }
         }
+        val shareBtn = MaterialButton(act, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Share raw stats (for troubleshooting)"; visibility = View.GONE; setOnClickListener { shareRaw() }
+        }
+        this@BatteryScreen.shareBtn = shareBtn
         val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(chips, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(refreshBtn)
         top.addView(row)
+        top.addView(shareBtn)
         addView(top)
         addView(RecyclerView(act).apply {
             layoutManager = LinearLayoutManager(act)
@@ -66,11 +85,22 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
 
     override fun refresh() {
         header.text = "Battery ${level()}% · reading battery stats…"
-        Bg.run({ BatteryStats.parse(Shell.exec("dumpsys batterystats --charged")) }) { r ->
+        Bg.run({
+            val text = Shell.exec("dumpsys batterystats --charged")
+            lastRaw = text
+            var rep = BatteryStats.parse(text)
+            if (rep.uids.isEmpty()) {
+                val checkin = Shell.exec("dumpsys batterystats --checkin --charged")
+                lastRaw = text + "\n\n===== checkin =====\n" + checkin
+                rep = rep.copy(uids = BatteryStats.parseCheckin(checkin))
+            }
+            rep
+        }) { r ->
             r.onSuccess { report = it; render() }
                 .onFailure {
                     report = null
                     header.text = "Battery ${level()}%\n${it.message ?: it}"
+                    shareBtn?.visibility = if (lastRaw.isNotEmpty()) View.VISIBLE else View.GONE
                     adapter.rows = emptyList()
                 }
         }
@@ -120,6 +150,10 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
                     bar = (1000 * metric(u) / max).toInt(),
                 )
             }
-        }) { r -> r.onSuccess { adapter.rows = it } }
+        }) { r -> r.onSuccess {
+            adapter.rows = it
+            shareBtn?.visibility = if (it.isEmpty()) View.VISIBLE else View.GONE
+            if (it.isEmpty()) header.append("\nNo per-app data found — tap \"Share raw stats\" and send it to the developer.")
+        } }
     }
 }

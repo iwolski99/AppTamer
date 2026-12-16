@@ -19,19 +19,22 @@ object BatteryStats {
         val uids: List<UidDrain>,
     )
 
-    private val uidLine = Regex("""^\s*uid\s+([0-9a-z]+):\s*([\d.]+)(.*)$""", RegexOption.IGNORE_CASE)
-    private val fgRe = Regex("""\bfg:\s*([\d.]+)""")
-    private val bgRe = Regex("""\bbg:\s*([\d.]+)""")
-    private val fgsRe = Regex("""\bfgs:\s*([\d.]+)""")
+    // "UID u0a250: 52.1 ..." / "Uid 1000: 3,4 ..." anywhere on a line (case and decimal comma tolerant)
+    private val uidLine = Regex("""\buid\s+(u\d+a\d+|u\d+i\d+|\d+)\s*:\s*([\d]+(?:[.,]\d+)?)(.*)$""", RegexOption.IGNORE_CASE)
+    private val fgRe = Regex("""\bfg:\s*([\d]+(?:[.,]\d+)?)""")
+    private val bgRe = Regex("""\bbg:\s*([\d]+(?:[.,]\d+)?)""")
+    private val fgsRe = Regex("""\bfgs:\s*([\d]+(?:[.,]\d+)?)""")
     private val capRe = Regex("""Capacity:\s*([\d.]+)""")
     private val compRe = Regex("""Computed drain:\s*([\d.]+)""")
     private val actualRe = Regex("""actual drain:\s*([\d.\-]+)""")
     private val timeRe = Regex("""Time on battery:\s*([^(\n]+)""")
     private val userAppRe = Regex("""^u(\d+)a(\d+)$""")
 
+    private fun num(s: String?) = s?.replace(',', '.')?.toDoubleOrNull()
+
     fun uidFromLabel(label: String): Int? {
         label.toIntOrNull()?.let { return it }
-        userAppRe.matchEntire(label)?.let { m ->
+        userAppRe.matchEntire(label.lowercase())?.let { m ->
             val user = m.groupValues[1].toInt()
             val app = m.groupValues[2].toInt()
             return user * 100_000 + 10_000 + app
@@ -39,6 +42,7 @@ object BatteryStats {
         return null // isolated (u0i..) and shared-gid UIDs are skipped
     }
 
+    /** Parse the human-readable `dumpsys batterystats --charged` output. */
     fun parse(text: String): Report {
         val lines = text.lines()
         val start = lines.indexOfFirst { it.contains("Estimated power use") }
@@ -54,9 +58,12 @@ object BatteryStats {
             val line = lines[i]
             if (line.isBlank()) continue
             val indent = line.indexOfFirst { !it.isWhitespace() }
-            if (indent <= headerIndent) break // next section
-            capRe.find(line)?.let { capacity = capacity ?: it.groupValues[1].toDoubleOrNull() }
-            compRe.find(line)?.let { computed = computed ?: it.groupValues[1].toDoubleOrNull() }
+            // Stop at the next top-level section, but only once we've collected app rows,
+            // because some Android builds print the per-app list in a sibling section.
+            if (indent <= headerIndent && seen.isNotEmpty() && !line.contains("UID", true)) break
+            if (i - start > 4000) break
+            capRe.find(line)?.let { capacity = capacity ?: num(it.groupValues[1]) }
+            compRe.find(line)?.let { computed = computed ?: num(it.groupValues[1]) }
             actualRe.find(line)?.let { actual = actual ?: it.groupValues[1] }
             val m = uidLine.find(line) ?: continue
             val uid = uidFromLabel(m.groupValues[1]) ?: continue
@@ -64,14 +71,31 @@ object BatteryStats {
             val rest = m.groupValues[3].substringBefore('(')
             seen[uid] = UidDrain(
                 uid = uid,
-                total = m.groupValues[2].toDoubleOrNull() ?: 0.0,
-                fg = fgRe.find(rest)?.groupValues?.get(1)?.toDoubleOrNull(),
-                bg = bgRe.find(rest)?.groupValues?.get(1)?.toDoubleOrNull(),
-                fgs = fgsRe.find(rest)?.groupValues?.get(1)?.toDoubleOrNull(),
+                total = num(m.groupValues[2]) ?: 0.0,
+                fg = num(fgRe.find(rest)?.groupValues?.get(1)),
+                bg = num(bgRe.find(rest)?.groupValues?.get(1)),
+                fgs = num(fgsRe.find(rest)?.groupValues?.get(1)),
             )
         }
         val time = timeRe.find(text)?.groupValues?.get(1)?.trim()
         return Report(capacity, computed, actual, time, seen.values.sortedByDescending { it.total })
+    }
+
+    /**
+     * Fallback: the machine-readable `--checkin` format, which is stable across versions.
+     * Per-app power lines look like:  9,10250,l,pwi,uid,52.1,0,...
+     */
+    fun parseCheckin(text: String): List<UidDrain> {
+        val out = LinkedHashMap<Int, Double>()
+        text.lineSequence().forEach { line ->
+            val f = line.split(',')
+            if (f.size >= 6 && f[3] == "pwi" && f[4] == "uid") {
+                val uid = f[1].toIntOrNull() ?: return@forEach
+                val mah = f[5].toDoubleOrNull() ?: return@forEach
+                out[uid] = (out[uid] ?: 0.0) + mah
+            }
+        }
+        return out.map { (uid, mah) -> UidDrain(uid, mah, null, null, null) }.sortedByDescending { it.total }
     }
 
     /** Friendly names for system UIDs that don't map to a single app. */
