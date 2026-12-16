@@ -29,6 +29,8 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
     private var shareBtn: View? = null
     private var report: BatteryStats.Report? = null
     private var lastRaw: String = ""
+    @Volatile private var rowErrors = 0
+    @Volatile private var lastRowError: String? = null
 
     private fun shareRaw() {
         val stats = lastRaw.lines()
@@ -65,7 +67,7 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
             text = "Refresh"; setOnClickListener { refresh() }
         }
         val shareBtn = MaterialButton(act, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
-            text = "Share raw stats (for troubleshooting)"; visibility = View.GONE; setOnClickListener { shareRaw() }
+            text = "Share raw stats (for troubleshooting)"; setOnClickListener { shareRaw() }
         }
         this@BatteryScreen.shareBtn = shareBtn
         val row = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
@@ -100,7 +102,6 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
                 .onFailure {
                     report = null
                     header.text = "Battery ${level()}%\n${it.message ?: it}"
-                    shareBtn?.visibility = if (lastRaw.isNotEmpty()) View.VISIBLE else View.GONE
                     adapter.rows = emptyList()
                 }
         }
@@ -124,9 +125,11 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
         val metric: (BatteryStats.UidDrain) -> Double = if (sortBackground && hasBg) ::bgOf else { u -> u.total }
         val max = sorted.maxOfOrNull(metric)?.takeIf { it > 0 } ?: 1.0
         val drain = rep.computedDrain?.takeIf { it > 0 }
+        rowErrors = 0
+        header.append("\nFound ${rep.uids.size} entries in battery stats.")
 
         Bg.run({
-            sorted.filter { metric(it) >= 0.05 }.take(80).map { u ->
+            sorted.filter { metric(it) >= 0.05 }.take(80).mapNotNull { u -> runCatching {
                 val pkgs = pm.getPackagesForUid(u.uid)?.toList().orEmpty()
                 val sysName = BatteryStats.systemUidName(u.uid)
                 val main = pkgs.firstOrNull()
@@ -149,11 +152,11 @@ class BatteryScreen(private val act: AppCompatActivity) : Screen {
                     icon = ai?.let { runCatching { pm.getApplicationIcon(it) }.getOrNull() } ?: act.getDrawable(R.drawable.ic_battery),
                     bar = (1000 * metric(u) / max).toInt(),
                 )
-            }
-        }) { r -> r.onSuccess {
+            }.onFailure { rowErrors++; lastRowError = it.toString() }.getOrNull() }
+        }) { r -> r.onFailure { header.append("\nError building list: $it") }.onSuccess {
             adapter.rows = it
-            shareBtn?.visibility = if (it.isEmpty()) View.VISIBLE else View.GONE
-            if (it.isEmpty()) header.append("\nNo per-app data found — tap \"Share raw stats\" and send it to the developer.")
+            if (rowErrors > 0) header.append("\n$rowErrors rows failed: $lastRowError")
+            if (it.isEmpty()) header.append("\nNo per-app data found — tap \"Share raw stats\" and send it.")
         } }
     }
 }
